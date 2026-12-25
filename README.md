@@ -6,6 +6,8 @@ A local Chinese–English writing and translation assistant for Apple Silicon Ma
 
 North 是一款在 Mac 本机运行的中英双语写作助手。输入中文，选择表达场景，查看自然英文和独立中文回译。也可直接输入英文译为中文。翻译无需 API 密钥。
 
+![North 2.4 在老师邮件场景下展示中文原文、自然英文和中文回译](North-demo.png)
+ 
 ## 使用方式
 
 - **中译英** 支持自动、朋友聊天、老师邮件、技术沟通四种场景。按 ⌘ Return 翻译。回译使用同一个模型，重要信息请核对数字、否定和范围。
