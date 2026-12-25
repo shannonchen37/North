@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+.venv/
+*.app/
+model/
+runtime/
+lib/
+*.safetensors
+*.jsonl
+.env*

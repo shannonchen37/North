@@ -1,0 +1,4 @@
+#!/bin/sh
+cd "$(dirname "$0")/../Resources" || exit 1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false
+exec ./runtime/bin/python3.12 -IB main.py
