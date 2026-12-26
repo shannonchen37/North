@@ -46,33 +46,79 @@ def visible_target(pid,desktop_top,window_number=None):
 def digest(text):
     return hashlib.sha256(text.strip().replace('\r\n','\n').encode()).digest()
 
-def read_entries(path):
-    # At most 2 MiB per changed file. Do not follow file or project links.
-    directory=os.open(Path(path).parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:fd=os.open(Path(path).name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=directory)
+def transcript(path,limit=8*1024*1024):
+    """Only complete JSONL records, scoped to the latest main-session branch."""
+    path=Path(path)
+    if path.suffix.lower()!='.jsonl' or path.name.startswith('agent-') or 'subagents' in path.parts:
+        raise ValueError('请选择主会话 JSONL 文件')
+    directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:fd=os.open(path.name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=directory)
     finally:os.close(directory)
     with os.fdopen(fd,'rb') as stream:
         st=os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):return None
-        start=max(0,st.st_size-2097152)
+        if not stat.S_ISREG(st.st_mode):raise ValueError('请选择普通文件')
+        start=max(0,st.st_size-limit)
         stream.seek(start)
-        data=stream.read(2097152)
-    lines=data.split(b'\n')[:-1]
-    if start:lines=lines[1:]
-    prompt=reply=None
-    for line in lines:
+        if start:stream.readline(limit)
+        data=stream.read(limit)
+    records={}
+    last=None
+    session=None
+    for i,line in enumerate(data.split(b'\n')[:-1]):
         try:r=json.loads(line)
         except (ValueError,RecursionError):continue
-        if not isinstance(r,dict) or r.get('isSidechain') or r.get('isMeta'):continue
-        role=r.get('type');msg=r.get('message')
-        if role not in ('user','assistant') or not isinstance(msg,dict) or msg.get('role',role)!=role:continue
-        blocks=msg.get('content')
-        if isinstance(blocks,str):body=blocks
-        elif isinstance(blocks,list):
-            if role=='user' and any(isinstance(x,dict) and x.get('type')=='tool_result' for x in blocks):continue
-            body='\n'.join(x['text'] for x in blocks if isinstance(x,dict) and x.get('type')=='text' and isinstance(x.get('text'),str))
-        else:continue
-        if not body.strip():continue
+        if not isinstance(r,dict) or r.get('isSidechain'):continue
+        role=r.get('type')
+        sid=r.get('sessionId')
+        if isinstance(sid,str) and role in ('user','assistant'):
+            if session and sid!=session:records.clear();last=None
+            session=sid
+        ident=r.get('uuid')
+        if not isinstance(ident,str):ident=i
+        parent=r.get('parentUuid',last)
+        if not isinstance(parent,(str,int)):parent=None
+        msg=r.get('message')
+        entry=None
+        if (role in ('assistant','user') and isinstance(msg,dict) and msg.get('role',role)==role
+            and not any(r.get(k) for k in ('isMeta','isCompactSummary','isVisibleInTranscriptOnly','isApiErrorMessage'))):
+            blocks=msg.get('content')
+            if isinstance(blocks,str):body=blocks
+            elif isinstance(blocks,list):
+                parts=[x for x in blocks if isinstance(x,dict)]
+                if role=='user' and any(x.get('type')=='tool_result' for x in parts):body=''
+                else:body='\n\n'.join(x['text'] for x in parts if x.get('type')=='text' and isinstance(x.get('text'),str))
+            else:body=''
+            if body.strip() and not body.lstrip().startswith(('<system-reminder','<local-command','<command-name','[Request interrupted','This session is being continued')):
+                entry=(role,body)
+        records[ident]=(parent,entry)
+        if entry:last=ident
+    result=[]
+    found=False
+    while last in records:
+        last,entry=records.pop(last)
+        if entry:
+            result.append(entry)
+            found=found or entry[0]=='user'
+            if found and len(result)>=6:break
+    return result[::-1]
+
+def recent_context(path):
+    import re
+    result=[]
+    remaining=4500
+    for role,body in reversed(transcript(path)[-6:]):
+        body=re.sub(r'(?s)```.*?(?:```|$)|~~~.*?(?:~~~|$)',' ',body)
+        body=re.sub(r'(?i)https?://\S+|/Users/\S+|\S+@\S+|(?:sk-|ghp_|github_pat_)\S+|<\||\|>|</?think>|ZXQ\d+QXZ',' ',body)
+        body=re.sub(r'(?im)^.*(?:api[_ -]?key|password|authorization:|bearer |private key|access[_ -]?token).*$','',body).strip()
+        cap=min(remaining,2600)
+        if cap<80:break
+        if len(body)>cap:body=body[:cap//2-2]+' … '+body[-cap//2+2:]
+        if body:result.append((role,body));remaining-=len(body)
+    return result[::-1]
+
+def read_entries(path):
+    prompt=reply=None
+    for role,body in transcript(path,2*1024*1024):
         if role=='user':prompt=digest(body);reply=None
         elif prompt is not None:reply=body
     return prompt,reply

@@ -5,7 +5,8 @@ sys.path[:0]=[str(ROOT),str(ROOT/'lib')]
 os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false')
 import objc, AppKit as A
 from Foundation import NSObject, NSTimer, NSMakeRect as rect, NSMakeSize, NSURL, NSProcessInfo
-from companion import Matcher, dock_frame, digest, visible_target
+from richtext import display, translate_markdown
+from companion import recent_context, Matcher, dock_frame, digest, visible_target
 from placement import CLAUDE, arrange, split, trusted
 from engine import STYLES, Model, Problem, latest, DEFAULT_PROFILE, OUTPUT_RULE, validate_profile
 NSProcessInfo.processInfo().setProcessName_('North')
@@ -26,14 +27,19 @@ def worker():
         events.put((0,'error',str(e) if isinstance(e,Problem) else '模型未加载 · '+type(e).__name__))
         return
     while True:
-        ticket,mode,source,profile,style=tasks.get()
+        ticket,mode,source,profile,style,context,cancel=tasks.get()
+        model.cancelled=cancel.is_set
         def send(kind,content):events.put((ticket,kind,content))
         try:
             if mode==0:
-                en=model.english(source,lambda msg:send('progress',msg),profile,style)
+                en=model.english(source,lambda msg:send('progress',msg),profile,style,context)
                 send('english',en)
-            else:en=source
-            send('chinese',model.chinese(en))
+                send('chinese',(model.chinese(en),0))
+            else:
+                def part(i,n,md):
+                    if cancel.is_set():raise Problem('翻译已取消')
+                    send('partial',(i,n,md))
+                send('chinese',translate_markdown(source,model.chinese,part,model.cell))
         except Problem as e:send('error',str(e))
         except Exception as e:send('error','本机生成失败 · '+type(e).__name__+'，请缩短文本后重试。')
 def label(parent,x,y,w,h,title,size=14,bold=False,muted=False):
@@ -70,6 +76,8 @@ class Controller(NSObject):
     def build(self):
         self.auto=None;self.wanted=None;self.since=0;self.matched=None;self.snapshot=None
         self.nextdock=0;self.undocked=None;self.narrow=False
+        self.cancel=threading.Event()
+        self.submitted=-1;self.rawSource='';self.rawChinese='';self.usedContext=False
         self.mode=0;self.ready=False;self.busy=False;self.ticket=0
         self.path=None;self.laststamp=None;self.nextread=0;self.saved=['','','']
         self.prefs=A.NSUserDefaults.alloc().initWithSuiteName_('local.north.mlx.translator')
@@ -129,6 +137,9 @@ class Controller(NSObject):
         self.folder=self.button(543,520,142,'自动匹配目录…','chooseFolder:')
         self.folder.setHidden_(True)
         self.file.setTitle_('手动选文件…')
+        self.context=A.NSButton.checkboxWithTitle_target_action_('会话上下文',self,'contextChanged:')
+        self.context.setState_(1);r.addSubview_(self.context)
+        self.copyZh.setToolTip_('复制中文译文，保留 Markdown 格式')
         self.src.setDelegate_(self)
         self.layoutViews(False)
         self.controls()
@@ -141,14 +152,16 @@ class Controller(NSObject):
             self.prefs.setBool_forKey_(True,'GuideShown23')
     @objc.python_method
     def controls(self):
-        self.count.setStringValue_(f'{len(self.src.string())} / 6000')
-        self.go.setEnabled_(self.ready and not self.busy and bool(self.src.string().strip()))
+        self.count.setStringValue_(f'{len(self.sourceText())} / {60000 if self.mode else 6000}')
+        self.go.setEnabled_(self.ready and not self.busy and bool(self.sourceText().strip()))
         self.copyEn.setEnabled_(bool(self.en.string()))
-        self.copyZh.setEnabled_(bool(self.zh.string()))
+        self.copyZh.setEnabled_(bool(self.rawChinese))
     @objc.python_method
     def invalidate(self):
+        self.cancel.set()
+        self.rawChinese=''
         self.ticket+=1;self.zh.setString_('');self.en.setString_('')
-        if self.ready:self.status.setStringValue_('已更改，等待翻译' if self.src.string() else '等待输入')
+        if self.ready:self.status.setStringValue_('已更改，等待翻译' if self.sourceText() else '等待输入')
         self.controls()
     def textDidChange_(self,note):self.invalidate()
     @objc.python_method
@@ -251,6 +264,9 @@ class Controller(NSObject):
         def frame(view,x,y,w,h):view.setFrame_(rect(x,y,w,h))
         reading=self.mode==1
         single=self.mode!=0
+        self.context.setHidden_(single)
+        self.context.setEnabled_(bool(self.path or self.matched))
+        self.context.setToolTip_('仅参考会话阅读中选定的最近正文。当前文件：'+str(self.path or self.matched or '尚未连接'))
         self.scene.setHidden_(single)
         self.indicator.setHidden_(compact)
         self.copyEn.setHidden_(single)
@@ -269,7 +285,8 @@ class Controller(NSObject):
             frame(self.folder,10,h-146,width/2-12,32)
             frame(self.file,width/2,h-146,width/2-10,32)
             top=h-(176 if reading else 142)
-            frame(self.left,17,top,width-136,24)
+            frame(self.left,17,top,width-136 if single else 78,24)
+            frame(self.context,94,top,119,24)
             frame(self.count,width-126,top,108,22)
             bottom=84
             gap=40
@@ -295,7 +312,7 @@ class Controller(NSObject):
             frame(self.desc,28,524,506 if reading else 645,25)
             frame(self.scene,710,521,126,30)
             frame(self.folder,540,520,145,34);frame(self.file,686,520,150,34)
-            frame(self.left,28,481,280,26);frame(self.count,309,482,109,23)
+            frame(self.left,28,481,125,26);frame(self.context,164,482,129,24);frame(self.count,309,482,109,23)
             frame(self.src.enclosingScrollView(),26,95,393,379)
             frame(self.right,440,481,334,26);frame(self.en.enclosingScrollView(),440,302,394,172)
             frame(self.lower,440,266,394,24)
@@ -303,11 +320,23 @@ class Controller(NSObject):
             frame(self.resetbtn,20,49,72,34);frame(self.go,256,49,168,34)
             frame(self.copyEn,583,49,122,34);frame(self.copyZh,708,49,132,34)
             frame(self.status,28,16,812,23)
-        self.go.setTitle_(('翻译为中文' if single else '检查并翻译')+'  ⌘↩')
+        for view in (self.src.enclosingScrollView(),self.left,self.count):
+            view.setHidden_(reading)
+        if reading:
+            if compact:
+                frame(self.right,17,top,width-132,24)
+                frame(self.copyZh,width-111,top-3,102,30)
+                frame(self.zh.enclosingScrollView(),15,bottom,width-30,top-bottom-6)
+            else:
+                frame(self.right,28,481,430,26)
+                frame(self.zh.enclosingScrollView(),26,95,808,379)
+                frame(self.go,95,49,140,34)
+        title=['检查并翻译','重新翻译','翻译为中文'][self.mode]
+        self.go.setTitle_(title+'  ⌘↩')
         self.folder.setHidden_(not reading)
         self.file.setHidden_(not reading)
         if self.mode==2:self.desc.setStringValue_('输入或粘贴英文  ·  自然中文，无需身份检查')
-        if self.mode==0:self.desc.setStringValue_(('阿拉斯加学生' if self.profile==DEFAULT_PROFILE else '自定义身份')+'  ·  表达场景')
+        if self.mode==0:self.desc.setStringValue_(('阿拉斯加学生' if self.profile==DEFAULT_PROFILE else '自定义身份')+('  ·  已连接会话' if self.path or self.matched else '  ·  表达场景'))
         self.desc.setToolTip_(self.desc.stringValue())
     @objc.python_method
     def dockTick(self):
@@ -386,6 +415,21 @@ class Controller(NSObject):
         if folder.is_dir():p.setDirectoryURL_(NSURL.fileURLWithPath_(str(folder)))
         if p.runModal()==A.NSModalResponseOK:self.trackFolder(str(p.URL().path()))
     @objc.python_method
+    def sourceText(self):
+        return self.rawSource if self.mode==1 else str(self.src.string())
+    @objc.python_method
+    def render(self,view,md):
+        try:display(view,md)
+        except Exception:view.setString_(md)
+    @objc.python_method
+    def showAnswer(self,answer):
+        self.rawSource=answer or ''
+        self.zh.scrollRangeToVisible_((0,0))
+        self.invalidate()
+    def contextChanged_(self,sender):
+        self.invalidate()
+        self.status.setStringValue_('将参考已连接的会话' if sender.state() else '本次仅翻译当前输入')
+    @objc.python_method
     def matchTick(self):
         if self.wanted and time.time()-self.since>1800:
             path,answer,status=None,None,'匹配已过期，请重新复制英文或手动选文件'
@@ -396,7 +440,7 @@ class Controller(NSObject):
         snapshot=(path,answer,status)
         if self.snapshot!=snapshot:
             self.snapshot=snapshot;self.matched=path
-            self.src.setString_(answer or '');self.invalidate()
+            self.showAnswer(answer)
             if not answer:self.status.setStringValue_(status)
             self.laststamp=None
         if answer and self.ready and not self.busy and self.laststamp!=snapshot:
@@ -404,19 +448,27 @@ class Controller(NSObject):
     def clear_(self,sender):
         if self.mode==1:
             if sender is not None:self.wanted=None;self.since=0
-            self.auto=None;self.snapshot=None;self.matched=None;self.saved[1]="";self.path=None;self.laststamp=None;self.desc.setStringValue_('请选目录自动匹配，或手动指定会话文件');self.desc.setToolTip_(None)
+            self.rawSource='';self.auto=None;self.snapshot=None;self.matched=None;self.saved[1]="";self.path=None;self.laststamp=None;self.desc.setStringValue_('请选目录自动匹配，或手动指定会话文件');self.desc.setToolTip_(None)
         self.src.setString_('');self.invalidate()
     def switchMode_(self,sender):
-        self.saved[self.mode]=self.src.string()
+        if self.mode!=1:self.saved[self.mode]=self.sourceText()
         self.mode=sender.selectedSegment()
         if self.auto:self.saved[1]='';self.snapshot=None
-        self.src.setString_(self.saved[self.mode]);self.src.setEditable_(self.mode!=1)
+        self.src.setEditable_(self.mode!=1)
+        self.src.setRichText_(False)
+        if self.mode==1:
+            self.rawSource=''
+            self.src.setString_('')
+        else:
+            self.src.setString_(self.saved[self.mode])
+            self.src.setFont_(A.NSFont.systemFontOfSize_(16))
+            self.src.setTextColor_(A.NSColor.labelColor())
         self.left.setStringValue_(['中文原文','助手英文原文','英文原文'][self.mode])
         self.right.setStringValue_('中文译文' if self.mode else '自然英文')
         self.lower.setHidden_(bool(self.mode));self.en.enclosingScrollView().setHidden_(bool(self.mode))
         self.zh.enclosingScrollView().setFrame_(rect(440,95,394,379 if self.mode else 165))
         self.resetbtn.setTitle_('断开' if self.mode==1 else '清空')
-        if self.mode==1:self.desc.setStringValue_(Path(self.path).name if self.path else '只读 .jsonl 文件 · 选择后跟随最新一条助手文本')
+        if self.mode==1:self.desc.setStringValue_(Path(self.path).name if self.path else '选择会话后自动翻译最新回复')
         self.invalidate()
         if self.mode==1:
             self.laststamp=None
@@ -439,17 +491,29 @@ class Controller(NSObject):
         self.status.setStringValue_('表达场景已切换为「'+str(sender.titleOfSelectedItem())+'」')
         self.win.makeFirstResponder_(self.src)
     def translate_(self,sender):
-        if self.busy or not self.ready or not self.src.string().strip():return
-        self.invalidate();self.busy=True;self.controls()
+        if self.busy or not self.ready or not self.sourceText().strip():return
+        self.invalidate();self.submitted=self.ticket;self.busy=True;self.controls()
         self.status.setStringValue_(['正在检查身份一致性…','正在翻译最新助手消息…','正在翻译英文…'][self.mode])
-        tasks.put((self.ticket,self.mode,str(self.src.string()),self.profile,str(self.scene.titleOfSelectedItem())))
+        context=[]
+        if self.mode==0 and self.context.state() and (self.path or self.matched):
+            try:
+                target=self.path
+                if self.auto:
+                    target,_,_=self.auto.scan(self.wanted,self.since)
+                    if self.wanted and time.time()-self.since>1800:target=None
+                    if target!=self.matched:target=None
+                if target:context=recent_context(target)
+            except (OSError,ValueError):pass
+        self.usedContext=bool(context)
+        self.cancel=threading.Event()
+        tasks.put((self.ticket,self.mode,self.sourceText(),self.profile,str(self.scene.titleOfSelectedItem()),context,self.cancel))
     def copyEnglish_(self,sender):
         value=str(self.en.string())
         if value and self.copyText(value) and not self.mode:
             self.wanted=digest(value);self.since=time.time()
             self.snapshot=None;self.saved[1]=''
             self.status.setStringValue_('已复制英文 · 自动匹配将优先核对本次英文')
-    def copyChinese_(self,sender):self.copyText(self.zh.string())
+    def copyChinese_(self,sender):self.copyText(self.rawChinese)
     @objc.python_method
     def copyText(self,value):
         if not value:return
@@ -463,9 +527,10 @@ class Controller(NSObject):
             except Exception as error:
                 self.dock.setTitle_('贴靠不可用')
                 self.dock.setToolTip_(type(error).__name__)
-        if self.mode==1 and self.auto and now>=self.nextread:
-            self.nextread=now+1.5
-            self.matchTick()
+        if self.mode==1 and now>=self.nextread:
+            self.nextread=now+0.55
+            if self.auto:self.matchTick()
+            elif self.path:self.fileTick()
         while not events.empty():
             ticket,kind,msg=events.get()
             if kind in ('chinese','error'):self.busy=False
@@ -474,19 +539,38 @@ class Controller(NSObject):
                 self.ready=True;self.indicator.setStringValue_(msg);msg='本机模型已加载 · 可开始翻译'
             if kind=='error' and not ticket:self.indicator.setStringValue_('加载失败')
             if kind=='english':self.en.setString_(msg);msg='正在从英文独立回译…'
-            if kind=='chinese':self.zh.setString_(msg);msg='本机翻译完成 · 请核对语义和技术细节'
+            if kind=='partial':
+                done,total,md=msg
+                self.render(self.zh,md)
+                msg=f'正在翻译 · {done}/{total} 行'
+            if kind=='chinese':
+                self.rawChinese,misses=msg
+                if self.mode:self.render(self.zh,self.rawChinese)
+                else:self.zh.setString_(self.rawChinese)
+                msg='翻译完成 · '+('已参考会话' if self.usedContext else '请核对语义与技术细节')
+                if not self.mode and self.context.state() and (self.path or self.auto) and not self.usedContext:
+                    msg='未匹配到可用上下文 · 仅翻译了当前输入'
+                if misses:msg=f'已完成 · {misses} 处未通过校验，保留原文'
             self.status.setStringValue_(msg);self.controls()
-        if self.mode==1 and self.path and self.ready and not self.busy and time.monotonic()>self.nextread:
-            self.nextread=time.monotonic()+1.5
-            try:
-                st=os.lstat(self.path);stamp=(st.st_ino,st.st_mtime_ns,st.st_size)
-                if stamp==self.laststamp:return
-                self.laststamp=stamp;text=latest(self.path)
-                if text!=self.src.string() or not self.zh.string():
-                    self.src.setString_(text);self.translate_(None)
-            except (OSError,Problem) as e:
-                self.src.setString_('');self.invalidate()
-                self.status.setStringValue_(str(e) if isinstance(e,Problem) else '无法读取会话文件，请重新选择。')
+    @objc.python_method
+    def fileTick(self):
+        try:
+            st=os.lstat(self.path)
+            stamp=(st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size)
+            if self.laststamp!=stamp:
+                self.laststamp=stamp
+                try:text=latest(self.path)
+                except Problem as err:
+                    self.showAnswer('')
+                    self.status.setStringValue_(str(err))
+                    return
+                if text!=self.rawSource:self.showAnswer(text)
+            if self.rawSource and self.ready and not self.busy and self.submitted!=self.ticket:
+                self.translate_(None)
+        except OSError:
+            self.laststamp=None
+            if self.rawSource:self.showAnswer('')
+            self.status.setStringValue_('无法读取会话文件，请重新选择。')
     def windowWillClose_(self,note):app.terminate_(None)
 
 def menu():
